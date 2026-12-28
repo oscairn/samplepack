@@ -8,17 +8,41 @@ permissions:
   contents: read
 
 jobs:
+  choose-macos-runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ secrets.ORG_RUNNERS_READ_TOKEN }}
+          IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
+        run: |
+          if [ "$IS_FORK" != "true" ] && [ -n "$GH_TOKEN" ]; then
+            idle=$(curl -sf --max-time 10 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              https://api.github.com/orgs/oscairn/actions/runners \
+              | jq '[.runners[] | select(.status == "online" and (.labels | map(.name) | index("oscairn-mini")))] | length' 2>/dev/null || echo 0)
+            if [ "${idle:-0}" -gt 0 ]; then
+              echo 'runner=["self-hosted","macOS","ARM64","oscairn-mini"]' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo 'runner=["macos-15"]' >> "$GITHUB_OUTPUT"
+
   build:
+    needs: [choose-macos-runner]
     name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-15' && fromJSON(needs.choose-macos-runner.outputs.runner) || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - { name: linux-arm64, os: ubuntu-24.04-arm, unix: true }
           - { name: linux-x86_64, os: ubuntu-24.04, unix: true, rustflags: "-C target-cpu=x86-64-v2" }
-          # macos-14 is no longer offered (its jobs were cancelled before starting); latest follows the supported image
-          - { name: macos-arm64, os: macos-latest, unix: true }
+          - { name: macos-arm64, os: macos-15, unix: true }
           - { name: windows-x86_64, os: windows-2022, unix: false }
     env:
       CARGO_TERM_COLOR: always
@@ -30,7 +54,7 @@ jobs:
       - name: flac tool (for the CLI tests)
         if: matrix.unix
         run: |
-          if command -v apt-get >/dev/null; then sudo apt-get install -y flac; else brew install flac; fi
+          if command -v flac >/dev/null; then :; elif command -v apt-get >/dev/null; then sudo apt-get install -y flac; else brew install flac; fi
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
