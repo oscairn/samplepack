@@ -1,6 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["crates/samplepack", "crates/samplepack-capi", "crates/samplepack-cli", "tests"]
+members = [
+    "crates/samplepack",
+    "crates/samplepack-capi",
+    "crates/samplepack-cli",
+    "crates/sample-playback",
+    "crates/sample-io",
+    "tests",
+]
 
 [workspace.package]
 version = "0.1.0"
