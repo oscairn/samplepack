@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The lane loop against a scalar model of what it computes: every kind of region, at several steps.
+use std::sync::Arc;
+
+use oscairn_sample_playback::bank::BANK;
+use oscairn_sample_playback::interp::{kernel_for, kernel_tap, Interpolator, KERNEL_BANK, KERNEL_FLOATS, PHASES, TAPS};
+use oscairn_sample_playback::simd::{Vf, W};
+use oscairn_sample_playback::stream::{streams, IoState, Source, StreamsIo, RING_FRAMES, STREAMS};
+use oscairn_sample_playback::view::{Loop, ViewError, GUARD_POST, GUARD_PRE, OVERREAD};
+use oscairn_sample_playback::{Heads, Hermite, Reader, SampleView, Sinc, Window, PIECE};
+
+#[test]
+fn the_bank_is_its_formula() {
+    for k in 0..KERNEL_BANK {
+        for phase in 0..=PHASES {
+            for tap in 0..TAPS {
+                let bank = f64::from(BANK.0[k * KERNEL_FLOATS + phase * TAPS + tap]);
+                assert!(
+                    (bank - kernel_tap(k, phase, tap)).abs() < 1e-7,
+                    "kernel {k} row {phase} tap {tap}"
+                );
+            }
+        }
+    }
+    assert_eq!(kernel_for(1.0), 0);
+    assert_eq!(kernel_for(0.0), ((KERNEL_BANK - 1) * KERNEL_FLOATS) as i32);
+}
+
+fn noise(frames: usize, channels: usize) -> Vec<i16> {
+    let mut x = 1u32;
+    (0..frames * channels)
+        .map(|_| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 16) as i16
+        })
+        .collect()
+}
+
+/// Virtual frame `x` of a region.
+fn at(pcm: &[i16], channels: usize, l: Option<Loop>, x: i64, c: usize) -> f64 {
+    let frames = (pcm.len() / channels) as i64;
+    let x = match l {
+        Some(l) if x >= i64::from(l.start) => {
+            i64::from(l.start) + (x - i64::from(l.start)) % i64::from(l.end - l.start)
+        }
+        _ => x,
+    };
+    if (0..frames).contains(&x) {
+        f64::from(pcm[x as usize * channels + c])
+    } else {
+        0.0
+    }
+}
+
+/// What the I/O thread would do, for a source of plain frames: the region's from the head on, or round its loop.
+struct Plain {
+    pcm: Vec<i16>,
+    channels: usize,
+    head: i64,
+    looped: Option<Loop>,
+}
+
+fn supply(io: &mut StreamsIo, unit: usize) {
+    for k in 0..STREAMS {
+        if matches!(io.poll(k), IoState::Free) {
+            continue;
+        }
+        while io.room(k).0 >= unit {
+            let s: &Plain = io.source(k).unwrap();
+            let from = s.head + WRITTEN.with(|w| w.get());
+            let block: Vec<i16> = (0..unit * s.channels)
+                .map(|i| {
+                    at(
+                        &s.pcm,
+                        s.channels,
+                        s.looped,
+                        from + (i / s.channels) as i64,
+                        i % s.channels,
+                    ) as i16
+                })
+                .collect();
+            let c = s.channels;
+            io.write(k, unit, |f, ch| block[f * c + ch]);
+            WRITTEN.with(|w| w.set(w.get() + unit as i64));
+        }
+    }
+}
+thread_local!(static WRITTEN: std::cell::Cell<i64> = const { std::cell::Cell::new(0) });
+
+fn play<I: Interpolator, const C: usize>(pcm: &[i16], view: &SampleView, l: Option<Loop>, step: f64, frames: usize) {
+    let (mut pool, mut io) = streams(None);
+    WRITTEN.with(|w| w.set(0));
+    let mut heads = Heads::<8>::default();
+    // SAFETY: the view outlives the reader
+    let mut reader = unsafe { Reader::start(view, &mut pool) }.unwrap();
+    let kernel = kernel_for(0.5);
+    heads.start(1);
+    heads.set_step(1, step, kernel, true);
+    let mut window = Window::default();
+    let exact_step = (step * 4_294_967_296.0).round() as i64;
+    let mut pos = 0i64;
+    let mut done = 0;
+    while done < frames {
+        supply(&mut io, 512);
+        let n = (1 + done % PIECE).min(frames - done);
+        let base = heads.feed::<I, C>(1, &mut reader, &mut pool, n, &mut window);
+        let bases = [heads.idle::<C>(0), base, heads.idle::<C>(2), heads.idle::<C>(3)];
+        let mut out = [[Vf::zero(); PIECE]; C];
+        // SAFETY: the bases were made just above
+        unsafe { heads.fetch::<I, C>(0, n, &bases, || Vf::splat(1.0), &mut out) };
+        assert!(
+            !reader.late(),
+            "the stream fell behind at {done}, step {step}, loop {l:?}, frame {}",
+            pos >> 32
+        );
+        for s in 0..n {
+            let (ix, frac) = (pos >> 32, (pos & 0xffff_ffff) as f64 / 4_294_967_296.0);
+            for (c, out) in out.iter().enumerate() {
+                let want: f64 = if I::BEHIND == 1 {
+                    let [a, b, d, e] = [-1, 0, 1, 2].map(|k| at(pcm, C, l, ix + k, c));
+                    let (c1, c2) = (0.5 * (d - a), a - 2.5 * b + 2.0 * d - 0.5 * e);
+                    let c3 = 0.5 * (e - a) + 1.5 * (b - d);
+                    ((c3 * frac + c2) * frac + c1) * frac + b
+                } else {
+                    let row = (frac * PHASES as f64) as usize;
+                    let u = frac * PHASES as f64 - row as f64;
+                    let tap = |r: usize, t| f64::from(BANK.0[kernel as usize + r * TAPS + t]);
+                    (0..TAPS)
+                        .map(|t| {
+                            let k = tap(row, t) + u * (tap(row + 1, t) - tap(row, t));
+                            k * at(pcm, C, l, ix + t as i64 - I::BEHIND as i64, c)
+                        })
+                        .sum()
+                };
+                let got = out[s].to_array();
+                assert!(
+                    (f64::from(got[1]) - want).abs() < 0.05,
+                    "step {step} frame {done}+{s}: {} not {want}",
+                    got[1]
+                );
+                assert_eq!([got[0], got[2], got[3]], [0.0; W - 1], "idle voices are silent");
+            }
+            pos += exact_step;
+        }
+        done += n;
+        if reader.ended() {
+            break; // the guard frames cover one piece past the end
+        }
+    }
+    assert_eq!(heads.position(1), pos);
+    reader.stop(&mut pool);
+    assert!(pool.take_wake() || !view.streams());
+}
+
+fn every_region<const C: usize>() {
+    let frames = 30_000;
+    let pcm = noise(frames, C);
+    let rate = 44_100.0;
+    let head = 4096usize;
+    let in_head = |head: usize| {
+        let mut d = vec![0; (GUARD_PRE as usize + head + OVERREAD as usize) * C];
+        d[GUARD_PRE as usize * C..][..head * C].copy_from_slice(&pcm[..head * C]);
+        SampleView::new(Arc::new(d), frames as u32, head as u32, C as u8, rate).unwrap()
+    };
+    let source = |looped| -> Source {
+        Arc::new(Plain {
+            pcm: pcm.clone(),
+            channels: C,
+            head: head as i64,
+            looped,
+        })
+    };
+    let short = Loop {
+        start: 9_000,
+        end: 9_037,
+    };
+    let long = Loop {
+        start: 5_000,
+        end: 29_000,
+    };
+    let mut body = pcm[short.start as usize * C..short.end as usize * C].to_vec();
+    body.extend([7; OVERREAD as usize]);
+    let whole = SampleView::whole(&pcm, C as u8, rate).unwrap();
+    let cases = [
+        (whole.clone(), None),
+        (whole.clone().with_loop(short, None).unwrap(), Some(short)),
+        (in_head(head).with_stream(source(None)), None),
+        (
+            in_head(head)
+                .with_loop(short, Some(Arc::new(body)))
+                .unwrap()
+                .with_stream(source(None)),
+            Some(short),
+        ),
+        (
+            in_head(head)
+                .with_loop(long, None)
+                .unwrap()
+                .with_stream(source(Some(long))),
+            Some(long),
+        ),
+    ];
+    for (view, l) in &cases {
+        view.check().unwrap();
+        for step in [0.31, 1.0, 1.4983, 7.3, 31.9] {
+            let frames = if l.is_some() {
+                20_000
+            } else {
+                (frames as f64 / step) as usize + 40
+            };
+            let frames = frames.min(20_000);
+            play::<Sinc, C>(&pcm, view, *l, step, frames);
+            play::<Hermite, C>(&pcm, view, *l, step, frames);
+        }
+    }
+    assert_eq!(in_head(head).check(), Err(ViewError::Missing(head as u32)));
+    assert_eq!(
+        whole.clone().with_loop(Loop { start: 5, end: 40_000 }, None).err(),
+        Some(ViewError::Loop)
+    );
+    let short_data = Arc::new(vec![0; frames * C]);
+    assert_eq!(
+        SampleView::new(short_data, frames as u32, frames as u32, C as u8, rate).err(),
+        Some(ViewError::Short)
+    );
+}
+
+#[test]
+fn every_region_plays_as_the_model_mono() {
+    every_region::<1>();
+}
+
+#[test]
+fn every_region_plays_as_the_model_stereo() {
+    every_region::<2>();
+}
+
+#[test]
+fn a_stream_that_stops_is_reported_late_and_its_ring_comes_back() {
+    let pcm = noise(30_000, 1);
+    let mut d = vec![0; (GUARD_PRE + 4096 + OVERREAD) as usize];
+    d[GUARD_PRE as usize..][..4096].copy_from_slice(&pcm[..4096]);
+    let source: Source = Arc::new(());
+    let view = SampleView::new(Arc::new(d), 30_000, 4096, 1, 44_100.0)
+        .unwrap()
+        .with_stream(source.clone());
+    let (mut pool, mut io) = streams(None);
+    let mut heads = Heads::<4>::default();
+    let mut window = Window::default();
+    // SAFETY: the view outlives the reader
+    let mut reader = unsafe { Reader::start(&view, &mut pool) }.unwrap();
+    heads.set_step(0, 1.0, 0, true);
+    let mut played = 0;
+    while !reader.late() {
+        let base = heads.feed::<Sinc, 1>(0, &mut reader, &mut pool, PIECE, &mut window);
+        let bases = [base, heads.idle::<1>(1), heads.idle::<1>(2), heads.idle::<1>(3)];
+        // SAFETY: the bases were made just above
+        unsafe { heads.fetch::<Sinc, 1>(0, PIECE, &bases, || Vf::splat(1.0), &mut [[Vf::zero(); PIECE]; 1]) };
+        played += PIECE;
+        assert!(played <= 4096 + RING_FRAMES, "never late");
+    }
+    reader.give_up();
+    assert!(!reader.late());
+    // every ring taken, then all of them back
+    let taken: Vec<_> = std::iter::from_fn(|| pool.take(&source, 1)).collect();
+    assert_eq!(taken.len(), STREAMS - 1);
+    assert!((0..STREAMS).all(|k| matches!(io.poll(k), IoState::Started)));
+    reader.stop(&mut pool);
+    taken.into_iter().for_each(|id| pool.release(id));
+    assert!((0..STREAMS).all(|k| matches!(io.poll(k), IoState::Free)));
+    assert_eq!(
+        Arc::strong_count(&source),
+        2,
+        "the I/O side dropped every ring's source"
+    );
+    assert!(pool.take(&source, 1).is_some());
+}
+
+const _: () = assert!(GUARD_POST as usize >= PIECE * 33);

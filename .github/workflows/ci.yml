@@ -36,7 +36,11 @@ jobs:
       - name: Clippy
         run: |
           cargo clippy --locked -p samplepack -p samplepack-capi -- -D warnings
-          cargo clippy --locked -p samplepack-tests -p samplepack-cli --all-targets -- -D warnings
+          cargo clippy --locked -p samplepack-tests -p samplepack-cli -p oscairn-sample-playback -p oscairn-sample-io --all-targets -- -D warnings
+      - name: no_std check (oscairn-sample-playback)
+        run: |
+          cargo check --locked -p oscairn-sample-playback --no-default-features
+          cargo check --locked -p oscairn-sample-playback --no-default-features --features scalar
       - name: Test
         run: cargo test --locked --workspace
         env:

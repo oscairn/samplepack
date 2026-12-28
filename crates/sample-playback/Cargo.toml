@@ -1,0 +1,25 @@
+[package]
+name = "oscairn-sample-playback"
+description = "Sample playback for Oscairn's instruments: interpolation, loops, streamed audio. no_std, no allocation while playing"
+version = "0.1.0"
+edition.workspace = true
+license = "AGPL-3.0-or-later"
+rust-version.workspace = true
+publish = false
+
+[features]
+default = ["std"]
+# std's float functions (the platform's libm); without it, the libm crate's.
+std = []
+# The scalar vector type as the native one (for targets without SIMD, and to compare with).
+scalar = []
+
+[dependencies]
+libm = "0.2"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+needless_range_loop = "allow"
+too_many_arguments = "allow"
