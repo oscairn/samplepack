@@ -109,7 +109,7 @@ pub struct Streams {
 
 /// A ring a voice holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StreamId(u8);
+pub struct StreamId(u16);
 
 /// Sets the pool's render mode, from any thread.
 #[derive(Clone)]
@@ -121,15 +121,16 @@ impl OfflineSwitch {
     }
 }
 
-/// The two sides of a new pool. `wait` serves offline renders.
-pub fn streams(wait: Option<Wait>) -> (Streams, StreamsIo) {
+/// The two sides of a new pool with `count` rings (clamped to at least 1). `wait` serves offline renders.
+pub fn streams_with_capacity(count: usize, wait: Option<Wait>) -> (Streams, StreamsIo) {
+    let count = count.clamp(1, usize::from(u16::MAX));
     let shared = Arc::new(Shared {
-        streams: (0..STREAMS).map(|_| Stream::new()).collect(),
+        streams: (0..count).map(|_| Stream::new()).collect(),
         offline: AtomicBool::new(false),
     });
     let io = StreamsIo {
         shared: shared.clone(),
-        known: alloc::vec![false; STREAMS],
+        known: alloc::vec![false; count],
     };
     (
         Streams {
@@ -142,14 +143,34 @@ pub fn streams(wait: Option<Wait>) -> (Streams, StreamsIo) {
     )
 }
 
-/// The pool's bytes (a memory estimate).
-pub const POOL_BYTES: usize = STREAMS * core::mem::size_of::<Stream>();
+/// The two sides of a new pool of [`STREAMS`] rings. `wait` serves offline renders.
+pub fn streams(wait: Option<Wait>) -> (Streams, StreamsIo) {
+    streams_with_capacity(STREAMS, wait)
+}
+
+/// Memory estimate in bytes for a pool of `count` rings.
+pub const fn pool_bytes_for(count: usize) -> usize {
+    count * core::mem::size_of::<Stream>()
+}
+
+/// The default pool's bytes (a memory estimate).
+pub const POOL_BYTES: usize = pool_bytes_for(STREAMS);
 
 impl Streams {
+    /// Creates a new pool with `count` rings (clamped to at least 1). `wait` serves offline renders.
+    pub fn with_capacity(count: usize, wait: Option<Wait>) -> (Self, StreamsIo) {
+        streams_with_capacity(count, wait)
+    }
+    /// Number of rings in this pool.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.shared.streams.len()
+    }
     /// A free ring for a voice that starts, given its source; `None` when every ring is taken.
     pub fn take(&mut self, source: &Source, channels: u8) -> Option<StreamId> {
-        let k = (0..STREAMS)
-            .map(|k| (self.next + k) % STREAMS)
+        let cap = self.shared.streams.len();
+        let k = (0..cap)
+            .map(|k| (self.next + k) % cap)
             .find(|&k| self.shared.streams[k].state.load(Acquire) == FREE)?;
         let s = &self.shared.streams[k];
         // SAFETY: a free ring's source belongs to the audio side; the I/O side emptied it before it freed the ring
@@ -157,9 +178,9 @@ impl Streams {
         s.channels.store(channels, Relaxed);
         s.speed.store(1f32.to_bits(), Relaxed);
         s.state.store(ACTIVE, Release);
-        self.next = (k + 1) % STREAMS;
+        self.next = (k + 1) % cap;
         self.wake = true;
-        Some(StreamId(k as u8))
+        Some(StreamId(k as u16))
     }
     /// The voice no longer reads its ring: the I/O thread may take it back.
     pub fn release(&mut self, id: StreamId) {
@@ -199,6 +220,11 @@ pub struct StreamsIo {
 }
 
 impl StreamsIo {
+    /// Number of rings in this pool.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.shared.streams.len()
+    }
     /// Ring `k`'s state now; a released ring is given back, its source dropped here.
     pub fn poll(&mut self, k: usize) -> IoState {
         let s = &self.shared.streams[k];

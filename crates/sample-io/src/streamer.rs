@@ -8,12 +8,47 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
-use oscairn_sample_playback::stream::{streams, IoState, Stream, Streams, StreamsIo, RING_FRAMES, STREAMS};
+use oscairn_sample_playback::stream::{
+    streams_with_capacity, IoState, Stream, Streams, StreamsIo, RING_FRAMES, STREAMS,
+};
 use oscairn_sample_playback::view::{Loop, GUARD_POST};
 
 use crate::hooks::{IDLE, STALL, THROTTLE, WAKES};
 use crate::lock;
 use crate::pack::{Decoder, Record};
+
+/// Minimum allowed cap when `OSCAIRN_MAX_STREAM_RINGS` is set.
+pub const MIN_STREAM_RINGS: usize = 16;
+/// Maximum allowed cap when `OSCAIRN_MAX_STREAM_RINGS` is set.
+pub const MAX_STREAM_RINGS: usize = 1024;
+
+fn apply_ring_cap(desired: usize, env_val: Option<&str>) -> usize {
+    match env_val.and_then(|s| s.trim().parse::<usize>().ok()) {
+        Some(raw) => desired.min(raw.clamp(MIN_STREAM_RINGS, MAX_STREAM_RINGS)),
+        None => desired,
+    }
+}
+
+/// Caps `desired` stream rings by the optional `OSCAIRN_MAX_STREAM_RINGS` environment variable
+/// (parsed as `usize` and clamped to `16..=1024`) if set by the Oscairn host or device configuration.
+pub fn stream_ring_cap(desired: usize) -> usize {
+    let val = std::env::var("OSCAIRN_MAX_STREAM_RINGS").ok();
+    apply_ring_cap(desired, val.as_deref())
+}
+
+/// Default stream ring budget for the current platform (`embedded` on embedded Linux `arm`/`aarch64`,
+/// `desktop` elsewhere), capped by [`stream_ring_cap`].
+pub fn default_ring_budget(embedded: usize, desktop: usize) -> usize {
+    let desired = if cfg!(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "arm")
+    )) {
+        embedded
+    } else {
+        desktop
+    };
+    stream_ring_cap(desired)
+}
 
 /// Zero frames of a one-shot's tail handed over at once.
 const TAIL_UNIT: u32 = 1024;
@@ -144,7 +179,7 @@ impl Run {
         let mut pools = lock(&self.pools);
         let mut best: Option<(f32, usize, usize)> = None;
         for (p, pool) in pools.iter_mut().enumerate() {
-            for k in 0..STREAMS {
+            for k in 0..pool.io.capacity() {
                 match pool.io.poll(k) {
                     IoState::Free => continue,
                     IoState::Started => pool.start(k),
@@ -253,8 +288,13 @@ pub struct Streamer {
 }
 
 impl Streamer {
-    /// A pool of rings for one engine, and the thread serving them. An error when the thread cannot start.
+    /// A pool of [`STREAMS`] rings for one engine, and the thread serving them. An error when the thread cannot start.
     pub fn new() -> std::io::Result<(Self, Streams)> {
+        Self::with_capacity(STREAMS)
+    }
+
+    /// A pool of `count` rings (clamped to at least 1) for one engine, and the thread serving them.
+    pub fn with_capacity(count: usize) -> std::io::Result<(Self, Streams)> {
         let mut running = lock(&RUNNING);
         let run = match &*running {
             Some((run, _)) => run.clone(),
@@ -270,13 +310,14 @@ impl Streamer {
             }
         };
         let waiter = run.clone();
-        let (streams, io) = streams(Some(Box::new(move |s, frame| waiter.wait(s, frame))));
+        let (streams, io) = streams_with_capacity(count, Some(Box::new(move |s, frame| waiter.wait(s, frame))));
+        let cap = io.capacity();
         let mut pools = lock(&run.pools);
         let id = pools.last().map_or(0, |p| p.id + 1);
         pools.push(Pool {
             id,
             io,
-            feeds: vec![Feed::default(); STREAMS],
+            feeds: vec![Feed::default(); cap],
         });
         drop(pools);
         Ok((Self { run, id }, streams))
@@ -303,5 +344,51 @@ impl Drop for Streamer {
             handle.thread().unpark();
             let _ = handle.join(); // it only panics when a check in it is wrong: nothing to do about it here
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_cap_parsing_and_clamping() {
+        // Unset or unparseable leaves desired untouched.
+        assert_eq!(apply_ring_cap(256, None), 256);
+        assert_eq!(apply_ring_cap(256, Some("")), 256);
+        assert_eq!(apply_ring_cap(256, Some("not-a-number")), 256);
+
+        // Caps desired downward when below desired.
+        assert_eq!(apply_ring_cap(256, Some("64")), 64);
+        assert_eq!(apply_ring_cap(256, Some(" 128 ")), 128);
+
+        // Does not raise desired above what was requested.
+        assert_eq!(apply_ring_cap(64, Some("512")), 64);
+
+        // Clamps env cap to 16..=1024.
+        assert_eq!(apply_ring_cap(256, Some("0")), MIN_STREAM_RINGS);
+        assert_eq!(apply_ring_cap(256, Some("4")), MIN_STREAM_RINGS);
+        assert_eq!(apply_ring_cap(2048, Some("4096")), MAX_STREAM_RINGS);
+        assert_eq!(apply_ring_cap(512, Some("4096")), 512);
+    }
+
+    #[test]
+    fn stream_ring_cap_reads_env_and_default_budget_applies_cap() {
+        let prev = std::env::var_os("OSCAIRN_MAX_STREAM_RINGS");
+        std::env::set_var("OSCAIRN_MAX_STREAM_RINGS", "48");
+        assert_eq!(stream_ring_cap(256), 48);
+        assert_eq!(stream_ring_cap(32), 32);
+        assert_eq!(default_ring_budget(64, 256), 48);
+        assert_eq!(default_ring_budget(24, 24), 24);
+        match prev {
+            Some(v) => std::env::set_var("OSCAIRN_MAX_STREAM_RINGS", v),
+            None => std::env::remove_var("OSCAIRN_MAX_STREAM_RINGS"),
+        }
+    }
+
+    #[test]
+    fn streamer_with_capacity_allocates_requested_rings() {
+        let (_streamer, streams) = Streamer::with_capacity(64).unwrap();
+        assert_eq!(streams.capacity(), 64);
     }
 }

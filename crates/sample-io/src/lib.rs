@@ -13,7 +13,7 @@ pub mod streamer;
 
 pub use loader::{Region, Samples};
 pub use pack::{Found, Pack, Record};
-pub use streamer::Streamer;
+pub use streamer::{default_ring_budget, stream_ring_cap, Streamer};
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
