@@ -5,7 +5,9 @@ use std::sync::Arc;
 use oscairn_sample_playback::bank::BANK;
 use oscairn_sample_playback::interp::{kernel_for, kernel_tap, Interpolator, KERNEL_BANK, KERNEL_FLOATS, PHASES, TAPS};
 use oscairn_sample_playback::simd::{Vf, W};
-use oscairn_sample_playback::stream::{streams, IoState, Source, StreamsIo, RING_FRAMES, STREAMS};
+use oscairn_sample_playback::stream::{
+    pool_bytes_for, streams, IoState, Source, Stream, Streams, StreamsIo, POOL_BYTES, RING_FRAMES, STREAMS,
+};
 use oscairn_sample_playback::view::{Loop, ViewError, GUARD_POST, GUARD_PRE, OVERREAD};
 use oscairn_sample_playback::{Heads, Hermite, Reader, SampleView, Sinc, Window, PIECE};
 
@@ -274,6 +276,59 @@ fn a_stream_that_stops_is_reported_late_and_its_ring_comes_back() {
         "the I/O side dropped every ring's source"
     );
     assert!(pool.take(&source, 1).is_some());
+}
+
+#[test]
+fn streams_with_capacity_and_pool_bytes_for() {
+    assert_eq!(pool_bytes_for(STREAMS), POOL_BYTES);
+    assert_eq!(pool_bytes_for(64), 64 * core::mem::size_of::<Stream>());
+    assert_eq!(pool_bytes_for(256), 256 * core::mem::size_of::<Stream>());
+    assert_eq!(pool_bytes_for(512), 512 * core::mem::size_of::<Stream>());
+
+    // Zero clamps to 1.
+    let (pool_zero, io_zero) = Streams::with_capacity(0, None);
+    assert_eq!(pool_zero.capacity(), 1);
+    assert_eq!(io_zero.capacity(), 1);
+
+    // Non-128 capacities: allocate all rings, verify exhaustion, release/reclaim, and wraparound.
+    for cap in [64usize, 256, 512] {
+        let (mut pool, mut io) = Streams::with_capacity(cap, None);
+        assert_eq!(pool.capacity(), cap);
+        assert_eq!(io.capacity(), cap);
+
+        let source: Source = Arc::new(cap);
+        let taken: Vec<_> = std::iter::from_fn(|| pool.take(&source, 2)).collect();
+        assert_eq!(taken.len(), cap, "cap {cap}: all rings allocated");
+        assert!(pool.take(&source, 2).is_none(), "cap {cap}: pool exhausted");
+        assert!((0..cap).all(|k| matches!(io.poll(k), IoState::Started)));
+        assert!((0..cap).all(|k| io.source::<usize>(k) == Some(&cap)));
+
+        // Release a subset including the last slot and first slot to test wraparound past `cap`.
+        let subset = [0, cap / 2, cap - 1];
+        for &idx in &subset {
+            pool.release(taken[idx]);
+        }
+        for &idx in &subset {
+            assert!(matches!(io.poll(idx), IoState::Free));
+        }
+
+        // Re-take those 3 rings (exercises next-cursor wraparound at `cap`).
+        let retaken: Vec<_> = std::iter::from_fn(|| pool.take(&source, 2)).collect();
+        assert_eq!(retaken.len(), subset.len());
+        assert!(pool.take(&source, 2).is_none());
+
+        // Release everything and verify all sources are dropped on the I/O side.
+        for (idx, id) in taken.into_iter().enumerate() {
+            if !subset.contains(&idx) {
+                pool.release(id);
+            }
+        }
+        for id in retaken {
+            pool.release(id);
+        }
+        assert!((0..cap).all(|k| matches!(io.poll(k), IoState::Free)));
+        assert_eq!(Arc::strong_count(&source), 1);
+    }
 }
 
 const _: () = assert!(GUARD_POST as usize >= PIECE * 33);
