@@ -17,20 +17,24 @@ use crate::hooks::{IDLE, STALL, THROTTLE, WAKES};
 use crate::lock;
 use crate::pack::{Decoder, Record};
 
-/// Minimum allowed cap when `OSCAIRN_MAX_STREAM_RINGS` is set.
+/// Minimum allowed non-zero cap when `OSCAIRN_MAX_STREAM_RINGS` is set.
 pub const MIN_STREAM_RINGS: usize = 16;
-/// Maximum allowed cap when `OSCAIRN_MAX_STREAM_RINGS` is set.
-pub const MAX_STREAM_RINGS: usize = 1024;
+/// Maximum allowed non-zero cap when `OSCAIRN_MAX_STREAM_RINGS` is set.
+pub const MAX_STREAM_RINGS: usize = 4096;
 
 fn apply_ring_cap(desired: usize, env_val: Option<&str>) -> usize {
     match env_val.and_then(|s| s.trim().parse::<usize>().ok()) {
-        Some(raw) => desired.min(raw.clamp(MIN_STREAM_RINGS, MAX_STREAM_RINGS)),
-        None => desired,
+        Some(0) => desired.max(1),
+        Some(raw) => desired.min(raw.clamp(MIN_STREAM_RINGS, MAX_STREAM_RINGS)).max(1),
+        None => desired.max(1),
     }
 }
 
 /// Caps `desired` stream rings by the optional `OSCAIRN_MAX_STREAM_RINGS` environment variable
-/// (parsed as `usize` and clamped to `16..=1024`) if set by the Oscairn host or device configuration.
+/// if set by the Oscairn host or device configuration:
+/// - `"0"` means uncapped (`desired.max(1)`).
+/// - Any non-zero `usize` is clamped to `16..=4096` and caps `desired` downward (`desired.min(cap).max(1)`).
+/// - Unset or unparseable leaves `desired` uncapped (`desired.max(1)`).
 pub fn stream_ring_cap(desired: usize) -> usize {
     let val = std::env::var("OSCAIRN_MAX_STREAM_RINGS").ok();
     apply_ring_cap(desired, val.as_deref())
@@ -353,23 +357,32 @@ mod tests {
 
     #[test]
     fn ring_cap_parsing_and_clamping() {
-        // Unset or unparseable leaves desired untouched.
+        // Unset or unparseable leaves desired untouched (at least 1).
         assert_eq!(apply_ring_cap(256, None), 256);
         assert_eq!(apply_ring_cap(256, Some("")), 256);
         assert_eq!(apply_ring_cap(256, Some("not-a-number")), 256);
 
+        // Zero means uncapped (no clamping, at least 1).
+        assert_eq!(apply_ring_cap(1024, Some("0")), 1024);
+        assert_eq!(apply_ring_cap(2048, Some("0")), 2048);
+        assert_eq!(apply_ring_cap(8192, Some(" 0 ")), 8192);
+        assert_eq!(apply_ring_cap(0, Some("0")), 1);
+
         // Caps desired downward when below desired.
         assert_eq!(apply_ring_cap(256, Some("64")), 64);
         assert_eq!(apply_ring_cap(256, Some(" 128 ")), 128);
+        assert_eq!(apply_ring_cap(512, Some("256")), 256);
 
         // Does not raise desired above what was requested.
         assert_eq!(apply_ring_cap(64, Some("512")), 64);
 
-        // Clamps env cap to 16..=1024.
-        assert_eq!(apply_ring_cap(256, Some("0")), MIN_STREAM_RINGS);
+        // Clamps non-zero env cap to 16..=4096.
         assert_eq!(apply_ring_cap(256, Some("4")), MIN_STREAM_RINGS);
-        assert_eq!(apply_ring_cap(2048, Some("4096")), MAX_STREAM_RINGS);
-        assert_eq!(apply_ring_cap(512, Some("4096")), 512);
+        assert_eq!(apply_ring_cap(256, Some("8")), MIN_STREAM_RINGS);
+        assert_eq!(apply_ring_cap(8192, Some("9999")), MAX_STREAM_RINGS);
+        assert_eq!(apply_ring_cap(2048, Some("4096")), 2048);
+        assert_eq!(apply_ring_cap(512, Some("9999")), 512);
+        assert_eq!(apply_ring_cap(0, Some("64")), 1);
     }
 
     #[test]
@@ -380,6 +393,9 @@ mod tests {
         assert_eq!(stream_ring_cap(32), 32);
         assert_eq!(default_ring_budget(64, 256), 48);
         assert_eq!(default_ring_budget(24, 24), 24);
+        std::env::set_var("OSCAIRN_MAX_STREAM_RINGS", "0");
+        assert_eq!(stream_ring_cap(1024), 1024);
+        assert_eq!(stream_ring_cap(2048), 2048);
         match prev {
             Some(v) => std::env::set_var("OSCAIRN_MAX_STREAM_RINGS", v),
             None => std::env::remove_var("OSCAIRN_MAX_STREAM_RINGS"),
