@@ -60,10 +60,14 @@ impl<const N: usize> Heads<N> {
     }
     /// A new step (source frames per output frame), at once or in a straight line over the next [`PIECE`] frames, and the
     /// kernel it plays through ([`crate::interp::kernel_for`]).
+    ///
+    /// Non-finite or out-of-range steps are clamped to `[0.0, MAX_STEP]` (with `NaN` treated as `0.0`), and `kernel` is
+    /// clamped to the valid bank range so audio-thread callers can never trigger panics or out-of-bounds reads.
     pub fn set_step(&mut self, i: usize, step: f64, kernel: i32, at_once: bool) {
-        debug_assert!((0.0..=MAX_STEP).contains(&step));
+        let step = if step.is_nan() { 0.0 } else { step.clamp(0.0, MAX_STEP) };
         let to = (step * 4_294_967_296.0).round() as i64;
-        self.kernel[i] = kernel;
+        let max_kernel = ((crate::interp::KERNEL_BANK - 1) * crate::interp::KERNEL_FLOATS) as i32;
+        self.kernel[i] = kernel.clamp(0, max_kernel);
         if at_once {
             self.step[i] = to;
             self.ramp[i] = 0;

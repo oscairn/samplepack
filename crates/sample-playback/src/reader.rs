@@ -157,12 +157,20 @@ impl Reader {
         if self.looped && *pos >> 32 > 1 << 30 {
             self.rebase::<C>(pos);
         }
-        let n = n as i64;
-        let last = *pos + (n - 1) * step + ramp * (n - 1) * n / 2;
-        let lo = (*pos >> 32) - behind as i64;
-        let hi = (last >> 32) + ahead as i64;
+        let n = n.min(PIECE) as i64;
+        let last = if n <= 1 {
+            *pos
+        } else {
+            let m = n - 1;
+            (*pos)
+                .saturating_add(m.saturating_mul(step))
+                .saturating_add(ramp.saturating_mul(m * n / 2))
+        };
+        let lo_pos = (*pos).min(last);
+        let hi_pos = (*pos).max(last);
+        let lo = (lo_pos >> 32) - behind as i64;
+        let hi = ((hi_pos >> 32) + ahead as i64).min(lo + WINDOW_FRAMES as i64 - 1);
         let count = (hi - lo + 1) as usize;
-        debug_assert!(count <= WINDOW_FRAMES);
         if !self.looped && *pos >> 32 >= i64::from(self.frames) {
             self.ended = true; // the reads stay in the zero guard
         }
@@ -187,8 +195,15 @@ impl Reader {
         // SAFETY: `start`'s contract
         let looped = unsafe { (*self.view).looped };
         let Some(l) = looped else { return };
-        let len = i64::from(l.end - l.start);
-        let off = ((*pos >> 32) - i64::from(l.start) - 64) / len * len;
+        let len = i64::from(l.end.saturating_sub(l.start));
+        if len <= 0 {
+            return;
+        }
+        let past = (*pos >> 32) - i64::from(l.start) - 64;
+        if past < len {
+            return;
+        }
+        let off = past / len * len;
         *pos -= off << 32;
         self.shift += off;
         self.seg_lo -= off;

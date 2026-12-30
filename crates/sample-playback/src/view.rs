@@ -62,12 +62,13 @@ impl SampleView {
     /// `data`: [`GUARD_PRE`] zero frames, the region's first `head` frames, then [`GUARD_POST`] zero frames when `head` is
     /// all `frames` of them, else [`OVERREAD`] frames of any value.
     pub fn new(data: Arc<Vec<i16>>, frames: u32, head: u32, channels: u8, rate: f32) -> Result<Self, ViewError> {
-        if frames == 0 || !(1..=2).contains(&channels) || rate.is_nan() || rate <= 0.0 {
+        if frames == 0 || !(1..=2).contains(&channels) || !rate.is_finite() || rate <= 0.0 {
             return Err(ViewError::Empty);
         }
         let head = head.min(frames);
         let post = if head == frames { GUARD_POST } else { OVERREAD };
-        if data.len() < (GUARD_PRE as usize + head as usize + post as usize) * usize::from(channels) {
+        let need = (u64::from(GUARD_PRE) + u64::from(head) + u64::from(post)) * u64::from(channels);
+        if (data.len() as u64) < need {
             return Err(ViewError::Short);
         }
         Ok(Self {
@@ -84,11 +85,23 @@ impl SampleView {
 
     /// A copy of a region's frames, interleaved, in memory whole.
     pub fn whole(pcm: &[i16], channels: u8, rate: f32) -> Result<Self, ViewError> {
-        let c = usize::from(channels.clamp(1, 2));
+        if !(1..=2).contains(&channels) || !rate.is_finite() || rate <= 0.0 {
+            return Err(ViewError::Empty);
+        }
+        let c = usize::from(channels);
         let frames = pcm.len() / c;
-        let mut data = vec![0; (GUARD_PRE as usize + frames + GUARD_POST as usize) * c];
+        let frames_u32 = u32::try_from(frames).map_err(|_| ViewError::Short)?;
+        if frames_u32 == 0 {
+            return Err(ViewError::Empty);
+        }
+        let total = (GUARD_PRE as usize)
+            .checked_add(frames)
+            .and_then(|n| n.checked_add(GUARD_POST as usize))
+            .and_then(|n| n.checked_mul(c))
+            .ok_or(ViewError::Short)?;
+        let mut data = vec![0; total];
         data[GUARD_PRE as usize * c..][..frames * c].copy_from_slice(&pcm[..frames * c]);
-        Self::new(Arc::new(data), frames as u32, frames as u32, channels, rate)
+        Self::new(Arc::new(data), frames_u32, frames_u32, channels, rate)
     }
 
     /// The frames from the head on (up to the loop's body, when that is in memory) come from `source`.
@@ -103,7 +116,8 @@ impl SampleView {
             return Err(ViewError::Loop);
         }
         if let Some(b) = &body {
-            if b.len() < ((l.end - l.start) * u32::from(self.channels) + OVERREAD) as usize {
+            let need = u64::from(l.end - l.start) * u64::from(self.channels) + u64::from(OVERREAD);
+            if (b.len() as u64) < need {
                 return Err(ViewError::Short);
             }
         }

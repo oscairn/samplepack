@@ -95,6 +95,7 @@ fn index_of(file: &File, header: &[u8], trailer: u64, end: u64) -> Result<Vec<In
 fn recover(file: &File, header: &[u8], size: u64) -> Result<(u64, Vec<IndexEntry>), Error> {
     // nothing committed past the header: an empty pack
     pack::Pack::check_tail(header, &[], PAGE)?;
+    let size = size.min(pack::MAX_PACK as u64);
     let mut best = (FIRST_PAGE, Vec::new());
     let mut at = FIRST_PAGE;
     while at + PREFIX as u64 <= size {
@@ -195,7 +196,7 @@ impl Pack {
     /// Asks the system to read bytes `[offset, offset + length)` ahead. Called for every span a sound needs, in ascending
     /// order, before anything is read (the format's "Ordering and locality").
     fn will_need(&self, offset: u64, length: u64) {
-        let end = (offset + length).min(self.len);
+        let end = offset.saturating_add(length).min(self.len);
         if end > offset {
             read_ahead(&self.file, offset, end - offset);
         }
@@ -415,45 +416,52 @@ impl Record {
     /// Frames from `from` on, interleaved, into `out` (whole frames), from the window when they lie in it.
     pub fn read(&self, from: u32, out: &mut [i16], d: &mut Decoder) -> io::Result<()> {
         let c = self.info.channels as usize;
-        let count = (out.len() / c) as u32;
-        if from + count <= self.info.window_frames {
-            let mut bytes = vec![0; out.len() * 2];
-            read_at(
-                &self.pack.file,
-                self.window_at() + u64::from(from) * c as u64 * 2,
-                &mut bytes,
-            )?;
-            for (x, b) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        let count = out.len() / c;
+        if count == 0 {
+            return Ok(());
+        }
+        let from_u64 = u64::from(from);
+        let end_u64 = from_u64.saturating_add(count as u64);
+        if end_u64 <= u64::from(self.info.window_frames) {
+            let samples = count * c;
+            let mut bytes = vec![0; samples * 2];
+            read_at(&self.pack.file, self.window_at() + from_u64 * c as u64 * 2, &mut bytes)?;
+            for (x, b) in out[..samples].iter_mut().zip(bytes.chunks_exact(2)) {
                 *x = i16::from_le_bytes([b[0], b[1]]);
             }
             return Ok(());
         }
-        let size = self.info.block_size;
-        let mut f = from;
-        while f < from + count {
+        let size = u64::from(self.info.block_size);
+        let mut f = from_u64;
+        while f < end_u64 {
             let (block, at) = (f / size, (f % size) as usize);
-            let got = self.decode_block(block, d)?;
-            let n = (from + count - f).min(size - at as u32) as usize;
-            let to = &mut out[(f - from) as usize * c..][..n * c];
+            let got = match u32::try_from(block) {
+                Ok(b) => self.decode_block(b, d)?,
+                Err(_) => 0,
+            };
+            let n = (end_u64 - f).min(size - at as u64) as usize;
+            let to = &mut out[(f - from_u64) as usize * c..][..n * c];
             for (k, frame) in to.chunks_exact_mut(c).enumerate() {
                 for (x, ch) in frame.iter_mut().zip(&d.channels) {
                     *x = if at + k < got { ch[at + k] } else { 0 };
                 }
             }
-            f += n as u32;
+            f += n as u64;
         }
         Ok(())
     }
 
     /// Asks the system to read ahead what frames `[from, from + count)` are decoded from, unless the window has them.
     pub(crate) fn hint(&self, from: u32, count: u32) {
-        if from + count <= self.info.window_frames {
+        let end = u64::from(from) + u64::from(count);
+        if end <= u64::from(self.info.window_frames) {
             return;
         }
         let last = self.table.len() - 1;
-        let block = |f: u32| self.table[(f as usize).min(last)];
-        let size = self.info.block_size;
-        let (a, b) = (block(from / size), block((from + count).div_ceil(size)));
-        self.pack.will_need(self.frames_at() + u64::from(a), u64::from(b - a));
+        let block = |f: u64| self.table[usize::try_from(f).unwrap_or(last).min(last)];
+        let size = u64::from(self.info.block_size);
+        let (a, b) = (block(u64::from(from) / size), block(end.div_ceil(size)));
+        self.pack
+            .will_need(self.frames_at() + u64::from(a), u64::from(b.saturating_sub(a)));
     }
 }

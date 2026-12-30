@@ -319,8 +319,12 @@ impl Samples {
         let mut buffers = Buffers::default();
         let kept: Vec<Kept> = regions
             .iter()
-            .map(|r| {
-                keep(r, &records[r.sample], whole, &mut buffers).ok_or_else(|| {
+            .enumerate()
+            .map(|(i, r)| {
+                let record = records
+                    .get(r.sample)
+                    .ok_or_else(|| format!("region {i}: sample index {} out of range", r.sample))?;
+                keep(r, record, whole, &mut buffers).ok_or_else(|| {
                     format!(
                         "{}: a region's start or end lies outside its sample",
                         name(&samples[r.sample])

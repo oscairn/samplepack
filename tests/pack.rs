@@ -624,3 +624,77 @@ fn writer_rejects_bad_input() {
     assert_eq!(pack::write_trailer(&[e], 8192, &mut t), Err(Error::BadOffset));
     assert_eq!(pack::write_trailer(&[e], 12288, &mut t), Ok(4096));
 }
+
+#[test]
+fn corrupt_and_overflow_inputs_never_panic() {
+    let (r0, r1) = (record(NOISE, 4096, "credit"), record(MONO, 0, ""));
+    let base = build(&[&r0, &r1]);
+    let mut scratch = vs();
+    let mut idx = [IndexEntry::default(); 8];
+
+    // Check overflow on Record::check_head with huge offset + length and length > MAX_PACK.
+    let overflow_entry = IndexEntry {
+        id: [0; 32],
+        offset: !(PAGE as u64 - 1),
+        length: PAGE as u64 * 2,
+        preload: PAGE as u64,
+    };
+    assert_eq!(
+        Record::check_head(&base[PAGE..2 * PAGE], &overflow_entry).unwrap_err(),
+        Error::BadOffset
+    );
+    let huge_entry = IndexEntry {
+        id: [0; 32],
+        offset: PAGE as u64,
+        length: (pack::MAX_PACK as u64) + PAGE as u64,
+        preload: PAGE as u64,
+    };
+    assert_eq!(
+        Record::check_head(&base[PAGE..2 * PAGE], &huge_entry).unwrap_err(),
+        Error::TooLarge
+    );
+
+    // Deterministic fuzz-like mutations: truncations, random byte flips, and extreme header values.
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    for cut in [
+        0,
+        1,
+        4,
+        24,
+        32,
+        PAGE - 1,
+        PAGE,
+        PAGE + 128,
+        base.len() - 33,
+        base.len() - 1,
+    ] {
+        let slice = &base[..cut.min(base.len())];
+        let _ = Pack::open(slice);
+        let _ = pack::recover(slice);
+        let _ = Record::parse(slice, 0);
+    }
+
+    for _ in 0..400 {
+        let mut mutated = base.clone();
+        let flips = 1 + (next_u64() as usize % 8);
+        for _ in 0..flips {
+            let pos = next_u64() as usize % mutated.len();
+            mutated[pos] ^= (next_u64() & 0xFF).max(1) as u8;
+        }
+        if let Ok(p) = Pack::open(&mutated) {
+            let _ = p.index(&mut idx);
+            let _ = verify_pack(&p, &mut scratch, &mut idx);
+            for e in p.entries() {
+                let _ = p.record(&e);
+            }
+        }
+        let _ = pack::recover(&mutated);
+    }
+}

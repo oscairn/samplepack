@@ -592,6 +592,7 @@ impl<'a> Record<'a> {
         if !e.offset.is_multiple_of(PAGE as u64) || e.offset < PAGE as u64 {
             return Err(Error::BadOffset);
         }
+        e.offset.checked_add(e.length).ok_or(Error::BadOffset)?;
         let info = Self::check_in(head, usize_of(e.length)?, e.offset, true)?;
         let preload = u64::from(info.head_len).wrapping_add(u64::from(info.window_bytes));
         if info.id != e.id || preload != e.preload {
@@ -611,6 +612,9 @@ impl<'a> Record<'a> {
         }
         if rd_u16(bytes, 4) != MAJOR {
             return Err(Error::UnsupportedVersion);
+        }
+        if length > MAX_PACK {
+            return Err(Error::TooLarge);
         }
         let p = if full {
             prefix_in(bytes, length)?
