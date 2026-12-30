@@ -240,3 +240,75 @@ fn a_region_too_long_for_memory_is_refused() {
     }
     assert_eq!(results[3], Ok(1)); // a short part of the same sample loads
 }
+
+#[test]
+fn corrupt_osp_files_and_edge_reads_never_panic() {
+    let valid = std::fs::read(sweep()).unwrap();
+    let dir = std::env::temp_dir().join(format!("oscairn-corrupt-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+
+    let mut seed = 0xD1B5_4A32_D192_ED03u64;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    // Truncated and randomly mutated .osp files must fail cleanly or recover without panicking.
+    for (i, cut) in [0usize, 1, 31, 32, PAGE - 1, PAGE, PAGE + 128, valid.len() - 1]
+        .into_iter()
+        .enumerate()
+    {
+        let p = dir.join(format!("trunc-{i}.osp"));
+        std::fs::write(&p, &valid[..cut.min(valid.len())]).unwrap();
+        let _ = Pack::open(&p);
+        let _ = Found::only(&p);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    for i in 0..40 {
+        let mut buf = valid.clone();
+        for _ in 0..(1 + (next_u64() as usize % 6)) {
+            let at = next_u64() as usize % buf.len();
+            buf[at] ^= (next_u64() & 0xFF).max(1) as u8;
+        }
+        let p = dir.join(format!("mut-{i}.osp"));
+        std::fs::write(&p, &buf).unwrap();
+        if let Ok(found) = Found::only(&p) {
+            if let Ok(rec) = found.check() {
+                let mut d = Decoder::new();
+                let mut out = [0i16; 64];
+                let _ = rec.read(0, &mut out, &mut d);
+            }
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Edge cases on Record::read (empty out, from near u32::MAX) and out-of-range Region::sample.
+    let record = Found::only(&sweep()).unwrap().check().unwrap();
+    let mut decoder = Decoder::new();
+    record.read(0, &mut [], &mut decoder).unwrap();
+    let mut tail = [0i16; 16];
+    record.read(u32::MAX - 4, &mut tail, &mut decoder).unwrap();
+    assert_eq!(tail, [0i16; 16]);
+
+    let samples = [b"sweep.osp".to_vec()];
+    let bad_region = Region {
+        sample: 5,
+        start: 0,
+        end: 0,
+        looped: None,
+    };
+    let err = Samples::load(
+        &samples,
+        &[bad_region],
+        &|_| Found::only(&sweep()),
+        false,
+        &mut Trace::default(),
+    )
+    .err()
+    .unwrap();
+    assert!(err.contains("out of range"), "{err}");
+}

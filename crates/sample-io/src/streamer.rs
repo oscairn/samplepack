@@ -3,7 +3,7 @@
 //! decodes ahead into each streaming voice's ring, most urgent first, and takes released rings back. The audio thread
 //! never waits for it and never takes a lock it holds; a voice whose next frames come too late is given up by the engine
 //! (docs/design.md, "Streaming").
-use std::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering::*};
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
@@ -93,6 +93,7 @@ struct Pool {
 #[derive(Default)]
 struct Run {
     pools: Mutex<Vec<Pool>>,
+    next_id: AtomicU64,
     stop: AtomicBool,
     /// Raised before the thread's last look for work; whoever lowers it unparks the thread, once.
     sleeping: AtomicBool,
@@ -122,7 +123,7 @@ impl Run {
         fence(SeqCst);
         self.wake();
         let mut guard = lock(&self.done_lock);
-        while s.written() < frame && !s.done() {
+        while s.written() < frame && !s.done() && !self.stop.load(Acquire) {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -147,6 +148,7 @@ impl Run {
     }
 
     fn work(&self) {
+        let _ = self.thread.set(thread::current());
         let mut decoder = Decoder::new();
         let mut armed = false; // `sleeping` was raised before this pass
         while !self.stop.load(Acquire) {
@@ -223,20 +225,28 @@ impl Pool {
         }
     }
 
+    /// Marks every ring in this pool as finished so offline waiters wake immediately on removal.
+    fn finish_all(&mut self) {
+        for k in 0..self.io.capacity() {
+            self.io.finish(k);
+        }
+    }
+
     /// Frames the next unit hands over: the rest of the block that holds the next frame, or a piece of the tail.
     fn unit(&self, k: usize) -> usize {
         let feed = self.feeds[k];
         let Some(s) = self.io.source::<Frames>(k) else { return 0 };
-        let size = s.record.info().block_size;
+        let size = u64::from(s.record.info().block_size);
         let n = if feed.at < s.stop {
-            (size - (s.start + feed.at) % size).min(s.stop - feed.at)
+            let pos = u64::from(s.start) + u64::from(feed.at);
+            (size - pos % size).min(u64::from(s.stop - feed.at))
         } else {
-            feed.zeros
+            u64::from(feed.zeros)
         };
         n.min(if feed.at < s.stop {
-            RING_FRAMES as u32
+            RING_FRAMES as u64
         } else {
-            TAIL_UNIT
+            u64::from(TAIL_UNIT)
         }) as usize
     }
 
@@ -245,25 +255,31 @@ impl Pool {
         let feed = &mut self.feeds[k];
         let Some(s) = self.io.source::<Frames>(k) else { return };
         if feed.at < s.stop {
-            let size = s.record.info().block_size;
-            let frame = s.start + feed.at;
+            let size = u64::from(s.record.info().block_size);
+            let frame = u64::from(s.start) + u64::from(feed.at);
             let at = (frame % size) as usize;
-            let Ok(got) = s.record.decode_block(frame / size, d) else {
-                // it cannot be read: nothing more comes, and the voice is given up as late
-                feed.done = true;
-                self.io.finish(k);
-                return;
+            let got = match u32::try_from(frame / size) {
+                Ok(block) => match s.record.decode_block(block, d) {
+                    Ok(got) => got,
+                    Err(_) => {
+                        // it cannot be read: nothing more comes, and the voice is given up as late
+                        feed.done = true;
+                        self.io.finish(k);
+                        return;
+                    }
+                },
+                Err(_) => 0,
             };
-            feed.at += n as u32;
+            feed.at = feed.at.saturating_add(n as u32);
             match s.looped {
-                Some(l) if feed.at == l.end => feed.at = l.start,
-                None if feed.at == s.stop => feed.done = !s.tail,
+                Some(l) if l.start < l.end && feed.at >= l.end => feed.at = l.start,
+                _ if feed.at >= s.stop => feed.done = !s.tail,
                 _ => {}
             }
             self.io
                 .write(k, n, |f, ch| if at + f < got { d.channels[ch][at + f] } else { 0 });
         } else {
-            feed.zeros -= n as u32;
+            feed.zeros = feed.zeros.saturating_sub(n as u32);
             feed.done = feed.zeros == 0;
             self.io.write(k, n, |_, _| 0);
         }
@@ -316,8 +332,8 @@ impl Streamer {
         let waiter = run.clone();
         let (streams, io) = streams_with_capacity(count, Some(Box::new(move |s, frame| waiter.wait(s, frame))));
         let cap = io.capacity();
+        let id = run.next_id.fetch_add(1, Relaxed);
         let mut pools = lock(&run.pools);
-        let id = pools.last().map_or(0, |p| p.id + 1);
         pools.push(Pool {
             id,
             io,
@@ -342,9 +358,16 @@ impl Drop for Streamer {
         let pool = at.map(|at| pools.remove(at));
         let last = pools.is_empty();
         drop(pools);
-        drop(pool); // its sources, outside the thread's lock
-        if let Some((run, handle)) = running.take_if(|_| last) {
+        if let Some(mut pool) = pool {
+            pool.finish_all();
+            drop(pool); // its sources, outside the thread's lock
+            self.run.notify();
+        }
+        let stop = running.take_if(|(r, _)| last && Arc::ptr_eq(r, &self.run));
+        drop(running); // release RUNNING before joining so concurrent callers never block on thread exit
+        if let Some((run, handle)) = stop {
             run.stop.store(true, Release);
+            run.notify();
             handle.thread().unpark();
             let _ = handle.join(); // it only panics when a check in it is wrong: nothing to do about it here
         }

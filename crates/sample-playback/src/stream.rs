@@ -150,7 +150,7 @@ pub fn streams(wait: Option<Wait>) -> (Streams, StreamsIo) {
 
 /// Memory estimate in bytes for a pool of `count` rings.
 pub const fn pool_bytes_for(count: usize) -> usize {
-    count * core::mem::size_of::<Stream>()
+    count.saturating_mul(core::mem::size_of::<Stream>())
 }
 
 /// The default pool's bytes (a memory estimate).
@@ -184,8 +184,10 @@ impl Streams {
     }
     /// The voice no longer reads its ring: the I/O thread may take it back.
     pub fn release(&mut self, id: StreamId) {
-        self.shared.streams[usize::from(id.0)].state.store(RELEASED, Release);
-        self.wake = true;
+        if let Some(s) = self.shared.streams.get(usize::from(id.0)) {
+            s.state.store(RELEASED, Release);
+            self.wake = true;
+        }
     }
     /// Whether a ring started, was released or was read on since the last call: the caller wakes its I/O thread.
     #[inline]
@@ -227,7 +229,9 @@ impl StreamsIo {
     }
     /// Ring `k`'s state now; a released ring is given back, its source dropped here.
     pub fn poll(&mut self, k: usize) -> IoState {
-        let s = &self.shared.streams[k];
+        let Some(s) = self.shared.streams.get(k) else {
+            return IoState::Free;
+        };
         match s.state.load(Acquire) {
             RELEASED => {
                 // SAFETY: a released ring belongs to the I/O side until it is free
@@ -250,7 +254,7 @@ impl StreamsIo {
     /// The source of a ring [`poll`](Self::poll) reported started or active.
     pub fn source<T: Any>(&self, k: usize) -> Option<&T> {
         // SAFETY: `known` says this side saw the ring active, and only this side leaves that state (in `poll`, by `&mut`)
-        let source = if self.known[k] {
+        let source = if self.known.get(k).copied().unwrap_or(false) {
             unsafe { (*self.shared.streams[k].source.get()).as_deref() }
         } else {
             None
@@ -259,7 +263,9 @@ impl StreamsIo {
     }
     /// Frames ring `k` has room for now, and the output frames until it runs out.
     pub fn room(&self, k: usize) -> (usize, f32) {
-        let s = &self.shared.streams[k];
+        let Some(s) = self.shared.streams.get(k) else {
+            return (0, 0.0);
+        };
         let ahead = s.written.load(Relaxed) - s.consumed.load(Acquire);
         let speed = f32::from_bits(s.speed.load(Relaxed)).max(1e-3);
         ((RING_FRAMES as i64 - ahead).max(0) as usize, ahead as f32 / speed)
@@ -267,7 +273,9 @@ impl StreamsIo {
     /// Hands over the next `n` frames, `value(frame, channel)` each. Frames past the ring's room are left out.
     pub fn write(&mut self, k: usize, n: usize, mut value: impl FnMut(usize, usize) -> i16) {
         let n = n.min(self.room(k).0);
-        let s = &self.shared.streams[k];
+        let Some(s) = self.shared.streams.get(k) else {
+            return;
+        };
         let c = usize::from(s.channels.load(Relaxed)).clamp(1, 2);
         let w = s.written.load(Relaxed);
         for f in 0..n {
@@ -281,6 +289,8 @@ impl StreamsIo {
     }
     /// Nothing more comes for ring `k` (after the last frames handed over).
     pub fn finish(&mut self, k: usize) {
-        self.shared.streams[k].done.store(true, Release);
+        if let Some(s) = self.shared.streams.get(k) {
+            s.done.store(true, Release);
+        }
     }
 }

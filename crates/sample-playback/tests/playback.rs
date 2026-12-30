@@ -329,6 +329,110 @@ fn streams_with_capacity_and_pool_bytes_for() {
         assert!((0..cap).all(|k| matches!(io.poll(k), IoState::Free)));
         assert_eq!(Arc::strong_count(&source), 1);
     }
+
+    // Out-of-bounds indices on StreamsIo and overflow on pool_bytes_for never panic.
+    let (mut pool, mut io) = Streams::with_capacity(2, None);
+    assert!(matches!(io.poll(99), IoState::Free));
+    assert!(io.source::<usize>(99).is_none());
+    assert_eq!(io.room(99), (0, 0.0));
+    io.write(99, 16, |_, _| 0);
+    io.finish(99);
+    assert_eq!(pool_bytes_for(usize::MAX), usize::MAX);
+    // Mismatched StreamId from a larger pool is safely ignored on release.
+    let (mut big, _big_io) = Streams::with_capacity(8, None);
+    let src: Source = Arc::new(());
+    let ids: Vec<_> = (0..8).filter_map(|_| big.take(&src, 1)).collect();
+    pool.release(ids[7]);
+}
+
+#[test]
+fn extreme_steps_nan_inf_and_invalid_views_never_panic() {
+    // Zero-length, invalid channels, non-finite / non-positive rates.
+    let pcm = noise(64, 2);
+    assert_eq!(SampleView::whole(&[], 1, 44_100.0).err(), Some(ViewError::Empty));
+    assert_eq!(SampleView::whole(&pcm, 0, 44_100.0).err(), Some(ViewError::Empty));
+    assert_eq!(SampleView::whole(&pcm, 3, 44_100.0).err(), Some(ViewError::Empty));
+    for bad_rate in [0.0_f32, -44_100.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(SampleView::whole(&pcm, 2, bad_rate).err(), Some(ViewError::Empty));
+    }
+
+    // Degenerate loops (start >= end, end > frames).
+    let view = SampleView::whole(&pcm, 2, 44_100.0).unwrap();
+    assert_eq!(
+        view.clone().with_loop(Loop { start: 10, end: 10 }, None).err(),
+        Some(ViewError::Loop)
+    );
+    assert_eq!(
+        view.clone().with_loop(Loop { start: 20, end: 10 }, None).err(),
+        Some(ViewError::Loop)
+    );
+    assert_eq!(
+        view.clone().with_loop(Loop { start: 0, end: 65 }, None).err(),
+        Some(ViewError::Loop)
+    );
+
+    // Loop body length u32 overflow check: frames = 2^31 + 100, head = 64, stereo, tiny body buffer.
+    let head_buf = Arc::new(vec![0i16; (GUARD_PRE as usize + 64 + OVERREAD as usize) * 2]);
+    let huge_view = SampleView::new(head_buf, 0x8000_0100, 64, 2, 44_100.0).unwrap();
+    let tiny_body = Arc::new(vec![0i16; OVERREAD as usize]);
+    assert_eq!(
+        huge_view
+            .with_loop(
+                Loop {
+                    start: 0,
+                    end: 0x8000_0000,
+                },
+                Some(tiny_body),
+            )
+            .err(),
+        Some(ViewError::Short)
+    );
+
+    // Extreme pitch ratios, NaN/Inf speeds, out-of-range kernels, ramping, and n = 0 piece.
+    let (mut pool, _io) = streams(None);
+    let mut heads = Heads::<4>::default();
+    let mut window = Window::default();
+    let looped_view = view.clone().with_loop(Loop { start: 4, end: 60 }, None).unwrap();
+    // SAFETY: `looped_view` stays alive until `reader` is dropped below.
+    let mut reader = unsafe { Reader::start(&looped_view, &mut pool) }.unwrap();
+    heads.start(0);
+
+    let extreme_steps = [
+        f64::NAN,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        -100.0,
+        -1e-9,
+        0.0,
+        1e-9,
+        32.0,
+        64.0,
+        1e12,
+        f64::MAX,
+        f64::MIN,
+    ];
+    let extreme_kernels = [i32::MIN, -1, 0, 100, i32::MAX];
+
+    for (idx, &step) in extreme_steps.iter().enumerate() {
+        let kernel = extreme_kernels[idx % extreme_kernels.len()];
+        for at_once in [true, false] {
+            heads.set_step(0, step, kernel, at_once);
+            for n in [0usize, 1, PIECE] {
+                let base = heads.feed::<Sinc, 2>(0, &mut reader, &mut pool, n, &mut window);
+                let bases = [base, heads.idle::<2>(1), heads.idle::<2>(2), heads.idle::<2>(3)];
+                let mut out = [[Vf::zero(); PIECE]; 2];
+                // SAFETY: `bases` came from `feed`/`idle` above for `Sinc`, `C = 2`, `n <= PIECE`.
+                unsafe { heads.fetch::<Sinc, 2>(0, n, &bases, || Vf::splat(1.0), &mut out) };
+                for ch in &out {
+                    for v in &ch[..n] {
+                        assert!(v.to_array().iter().all(|x| x.is_finite()));
+                    }
+                }
+            }
+            heads.hold(0);
+        }
+    }
+    reader.stop(&mut pool);
 }
 
 const _: () = assert!(GUARD_POST as usize >= PIECE * 33);
