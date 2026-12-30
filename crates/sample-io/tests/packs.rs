@@ -312,3 +312,66 @@ fn corrupt_osp_files_and_edge_reads_never_panic() {
     .unwrap();
     assert!(err.contains("out of range"), "{err}");
 }
+
+#[test]
+fn found_at_works_when_pack_ids_are_not_in_file_order_and_rejects_duplicate_ids() {
+    let valid = std::fs::read(sweep()).unwrap();
+    let orig = Pack::open(&sweep()).unwrap();
+    let (_, found0) = orig.samples().next().unwrap();
+    let rec0 = found0.check().unwrap();
+    let rec_len = rec0.info().length as usize;
+    let rec_bytes = &valid[PAGE..PAGE + rec_len];
+
+    // Two records in file order with descending SampleIds (0xFF.. before 0x01..).
+    let id_hi = [0xFFu8; 32];
+    let id_lo = [0x01u8; 32];
+    let make_pack = |id_a: [u8; 32], id_b: [u8; 32]| {
+        let mut pack = vec![0u8; PAGE];
+        write_pack_header(&mut pack).unwrap();
+        let off_a = pack.len() as u64;
+        pack.extend_from_slice(rec_bytes);
+        let off_b = pack.len() as u64;
+        pack.extend_from_slice(rec_bytes);
+        let preload = u64::from(rec0.info().head_len) + u64::from(rec0.info().window_bytes);
+        let entries = [
+            IndexEntry {
+                id: id_a,
+                offset: off_a,
+                length: rec_len as u64,
+                preload,
+            },
+            IndexEntry {
+                id: id_b,
+                offset: off_b,
+                length: rec_len as u64,
+                preload,
+            },
+        ];
+        let mut trailer = vec![0u8; trailer_len(entries.len()).unwrap()];
+        write_trailer(&entries, pack.len() as u64, &mut trailer).unwrap();
+        pack.extend(trailer);
+        (pack, off_a, off_b)
+    };
+
+    let dir = std::env::temp_dir().join(format!("oscairn-index-order-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+
+    let (bytes, off_a, off_b) = make_pack(id_hi, id_lo);
+    let p_unsorted = dir.join("unsorted-ids.osp");
+    std::fs::write(&p_unsorted, &bytes).unwrap();
+    assert!(
+        Found::at(&p_unsorted, off_a, &id_hi, 0, 0).is_ok(),
+        "Found::at missed first record when IDs are not in file order"
+    );
+    assert!(
+        Found::at(&p_unsorted, off_b, &id_lo, 0, 0).is_ok(),
+        "Found::at missed second record when IDs are not in file order"
+    );
+
+    let (dup_bytes, _, _) = make_pack(id_hi, id_hi);
+    let p_dup = dir.join("dup-ids.osp");
+    std::fs::write(&p_dup, &dup_bytes).unwrap();
+    assert!(Pack::open(&p_dup).is_err(), "duplicate IDs in trailer must be rejected");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

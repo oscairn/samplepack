@@ -73,13 +73,20 @@ unsafe fn output<'a, T>(p: *mut T, cap: usize, max: usize) -> Result<&'a mut [T]
     Ok(unsafe { core::slice::from_raw_parts_mut(p, cap) })
 }
 
-fn overlaps<A, B>(a: &[A], b: &[B]) -> bool {
-    let (a0, b0) = (a.as_ptr() as usize, b.as_ptr() as usize);
-    let (a1, b1) = (
-        a0.wrapping_add(a.len().wrapping_mul(size_of::<A>())),
-        b0.wrapping_add(b.len().wrapping_mul(size_of::<B>())),
-    );
-    !a.is_empty() && !b.is_empty() && a0 < b1 && b0 < a1
+/// Checks whether two caller-supplied raw pointer ranges overlap, before creating Rust references.
+fn raw_overlaps<A, B>(a: *const A, a_len: usize, b: *const B, b_len: usize) -> bool {
+    if a.is_null() || b.is_null() || a_len == 0 || b_len == 0 {
+        return false;
+    }
+    let Some(a_bytes) = a_len.checked_mul(size_of::<A>()) else {
+        return true;
+    };
+    let Some(b_bytes) = b_len.checked_mul(size_of::<B>()) else {
+        return true;
+    };
+    let (a0, b0) = (a as usize, b as usize);
+    let (a1, b1) = (a0.saturating_add(a_bytes), b0.saturating_add(b_bytes));
+    a0 < b1 && b0 < a1
 }
 
 fn scratch<'a>(p: *mut Scratch) -> Result<&'a mut Scratch, Error> {
@@ -112,17 +119,18 @@ pub unsafe extern "C" fn sp_flac_decode_frame(
     // SAFETY: non-null and aligned; the caller provides a writable `sp_flac_frame_info`.
     unsafe { info.write(FrameInfo::default()) };
     let run = || -> Result<FrameInfo, Error> {
-        // SAFETY: forwarded caller contract.
+        let cap = capacity.min(flac::MAX_BLOCK);
+        if raw_overlaps(ch0, cap, ch1, cap) {
+            return Err(Error::InvalidArgument);
+        }
+        // SAFETY: forwarded caller contract; `ch0` and `ch1` are disjoint.
         let (data, o0, o1) = unsafe {
             (
                 input(data, len)?,
-                output(ch0, capacity, flac::MAX_BLOCK)?,
-                output(ch1, capacity, flac::MAX_BLOCK)?,
+                output(ch0, cap, flac::MAX_BLOCK)?,
+                output(ch1, cap, flac::MAX_BLOCK)?,
             )
         };
-        if overlaps(o0, o1) {
-            return Err(Error::InvalidArgument);
-        }
         flac::decode_frame(data, flags, scratch(scratch_ptr)?, o0, o1)
     };
     match run() {
@@ -454,7 +462,11 @@ pub unsafe extern "C" fn sp_pack_tail_index(
         let t = Pack::check_tail(pack_bytes(header, header_len)?, pack_bytes(tail, tail_len)?, len)?;
         *info = PackInfo {
             length: len as u64,
-            trailer_offset: len.wrapping_sub(tail_len) as u64,
+            trailer_offset: if len == pack::PAGE {
+                len as u64
+            } else {
+                len.wrapping_sub(tail_len) as u64
+            },
             records: t.records() as u64,
             minor: u32::from(t.minor()),
             reserved: 0,
@@ -583,13 +595,13 @@ pub unsafe extern "C" fn sp_record_decode(
         *fw = 0;
         let r = record(data, len, entry)?;
         let bad = |_| pack::Error::InvalidArgument;
+        if raw_overlaps(ch0, capacity, ch1, capacity) {
+            return Err(pack::Error::InvalidArgument);
+        }
         let (o0, o1) = (
             output(ch0, capacity, usize::MAX).map_err(bad)?,
             output(ch1, capacity, usize::MAX).map_err(bad)?,
         );
-        if overlaps(o0, o1) {
-            return Err(pack::Error::InvalidArgument);
-        }
         let s = scratch(scratch_ptr).map_err(bad)?;
         *fw = r.decode(first_block, blocks, flags, s, o0, o1)? as u64;
         Ok(())
@@ -795,11 +807,11 @@ pub unsafe extern "C" fn sp_waveform_build(
     let run = || unsafe {
         let n = arg(out_ref(written))?;
         *n = 0;
-        let (b, i) = (arg(in_slice(banks, count))?, arg(in_slice(ids, id_count))?);
-        let o = arg(output(out, capacity, usize::MAX))?;
-        if overlaps(o, b) || overlaps(o, i) {
+        if raw_overlaps(out, capacity, banks, count) || raw_overlaps(out, capacity, ids, id_count) {
             return Err(waveform::Error::InvalidArgument);
         }
+        let (b, i) = (arg(in_slice(banks, count))?, arg(in_slice(ids, id_count))?);
+        let o = arg(output(out, capacity, usize::MAX))?;
         *n = match waveform::build(b, i, o) {
             Err(waveform::Error::BufferTooSmall) => {
                 *n = waveform::file_len(b, i)?;

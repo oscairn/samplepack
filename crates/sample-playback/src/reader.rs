@@ -156,6 +156,12 @@ impl Reader {
     ) -> *const f32 {
         if self.looped && *pos >> 32 > 1 << 30 {
             self.rebase::<C>(pos);
+        } else if !self.looped && *pos >> 32 >= i64::from(self.frames) {
+            self.ended = true; // the reads stay in the zero guard
+            let hold = i64::from(self.frames).saturating_add(64);
+            if *pos >> 32 > 1 << 30 && hold < i64::from(i32::MAX) - 1024 {
+                *pos = hold << 32;
+            }
         }
         let n = n.min(PIECE) as i64;
         let last = if n <= 1 {
@@ -275,11 +281,15 @@ impl Reader {
                 };
                 (first.wrapping_offset(r as isize * C as isize), end - r, end - r)
             }
-            _ if x < resident => (
+            _ if x >= -i64::from(GUARD_PRE) && x < resident => (
                 view.first().wrapping_offset(x as isize * C as isize),
                 resident - x,
                 resident - x,
             ),
+            _ if x < -i64::from(GUARD_PRE) => {
+                let k = (-i64::from(GUARD_PRE) - x).min(i64::from(GUARD_POST));
+                (ZEROS.as_ptr(), k, 0)
+            }
             _ => {
                 let Some(id) = self.stream else {
                     return (ZEROS.as_ptr(), 0);
@@ -312,5 +322,51 @@ impl Reader {
         self.seg_lo = x;
         self.seg_hi = x + cache.max(0);
         (at, k)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interp::{Interpolator, Sinc};
+    use crate::stream::streams;
+
+    #[test]
+    fn one_shot_clamps_position_before_i32_wraparound() {
+        let pcm = alloc::vec![1000i16; 64];
+        let view = SampleView::whole(&pcm, 1, 44_100.0).unwrap();
+        let (mut pool, _io) = streams(None);
+        // SAFETY: `view` stays alive until `reader` is dropped below.
+        let mut reader = unsafe { Reader::start(&view, &mut pool) }.unwrap();
+        let mut window = Window::default();
+        // Position well past the one-shot end and past 2^30 (would overflow i64/i32 if unclamped).
+        let mut pos = ((1i64 << 30) + 100) << 32;
+        let step = (MAX_STEP * 4_294_967_296.0) as i64;
+        let _base = reader.feed::<1>(
+            &mut pool,
+            &mut pos,
+            step,
+            0,
+            PIECE,
+            (Sinc::BEHIND, Sinc::AHEAD),
+            &mut window,
+        );
+        assert!(reader.ended());
+        assert!(
+            (pos >> 32) < i64::from(i32::MAX) - 1024,
+            "one-shot position must be clamped safely below i32::MAX, got {}",
+            pos >> 32
+        );
+        // Even a wrapped/negative position below -GUARD_PRE must stay in zeros, never OOB.
+        let mut neg_pos = -10_000i64 << 32;
+        let _base = reader.feed::<1>(
+            &mut pool,
+            &mut neg_pos,
+            step,
+            0,
+            PIECE,
+            (Sinc::BEHIND, Sinc::AHEAD),
+            &mut window,
+        );
     }
 }

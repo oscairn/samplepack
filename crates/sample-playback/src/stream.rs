@@ -272,6 +272,9 @@ impl StreamsIo {
     }
     /// Hands over the next `n` frames, `value(frame, channel)` each. Frames past the ring's room are left out.
     pub fn write(&mut self, k: usize, n: usize, mut value: impl FnMut(usize, usize) -> i16) {
+        if !self.known.get(k).copied().unwrap_or(false) {
+            return;
+        }
         let n = n.min(self.room(k).0);
         let Some(s) = self.shared.streams.get(k) else {
             return;
