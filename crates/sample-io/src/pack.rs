@@ -87,7 +87,9 @@ fn index_of(file: &File, header: &[u8], trailer: u64, end: u64) -> Result<Vec<In
     let mut tail = vec![0; (end - trailer) as usize];
     read_at(file, trailer, &mut tail).map_err(|_| Error::BadFooter)?;
     let tail = pack::Pack::check_tail(header, &tail, usize::try_from(end).map_err(|_| Error::TooLarge)?)?;
-    Ok(tail.entries().collect())
+    let mut index = vec![IndexEntry::default(); tail.records()];
+    tail.index(&mut index)?;
+    Ok(index)
 }
 
 /// The committed length and index of a pack whose last bytes are not a footer (an append in progress): those of its last

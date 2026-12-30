@@ -111,6 +111,9 @@ static int pack_calls(const char *pack_path, const char *pcm_path) {
         if (sp_pack_tail_index(p, SP_PACK_PAGE, p + toff, len - toff, len, &ti, tidx, 4, &n) != SP_OK || n != 2 || ti.records != 2
             || ti.trailer_offset != pi.trailer_offset || memcmp(tidx, idx, 2 * sizeof idx[0])) return 51;
         if (sp_pack_tail_index(p, SP_PACK_PAGE, p + toff + SP_PACK_PAGE, len - toff - SP_PACK_PAGE, len, &ti, tidx, 4, &n) == SP_OK) return 52;
+        if (sp_pack_tail_index(p, SP_PACK_PAGE, p, SP_PACK_PAGE, SP_PACK_PAGE, &ti, tidx, 4, &n) != SP_OK
+            || ti.records != 0 || ti.trailer_offset != SP_PACK_PAGE || n != 0) return 57;
+        if (sp_record_decode(p, len, &idx[pos], 0, 1, 0, &fs, l, l, 4096, &got) != SP_ERR_INVALID_ARGUMENT) return 58;
         if (sp_record_head(p + idx[pos].offset, (size_t)idx[pos].preload, &idx[pos], &hi) != SP_OK || memcmp(&hi, &ri, sizeof hi)) return 53;
         if (sp_record_head(p + idx[pos].offset, 100, &idx[pos], &hi) == SP_OK) return 54;
         sp_index_entry other = idx[pos]; other.length += SP_PACK_PAGE;
